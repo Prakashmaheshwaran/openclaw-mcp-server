@@ -7,10 +7,16 @@ import {
   ListToolsRequestSchema,
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 // OpenClaw Gateway configuration
 const GATEWAY_URL = process.env.OPENCLAW_GATEWAY_URL || "http://127.0.0.1:18789";
 const GATEWAY_TOKEN = process.env.OPENCLAW_GATEWAY_TOKEN || "";
+// Path to the `openclaw` CLI used for WebSocket gateway methods (cron.*, node.*,
+// config.get) that are not exposed on the HTTP /tools/invoke surface.
+const OPENCLAW_CLI = process.env.OPENCLAW_CLI || "openclaw";
+const GATEWAY_METHOD_TIMEOUT_MS = Number(process.env.OPENCLAW_METHOD_TIMEOUT_MS || 20000);
 
 // Tool definitions for OpenClaw Gateway
 const OPENCLAW_TOOLS: Tool[] = [
@@ -296,44 +302,86 @@ const OPENCLAW_TOOLS: Tool[] = [
   },
 ];
 
-// Map MCP tool names to OpenClaw tool names and build args
-function mapToolCall(mcpToolName: string, mcpArgs: Record<string, unknown>): { tool: string; args: Record<string, unknown> } {
-  const toolMapping: Record<string, { tool: string; action?: string }> = {
-    openclaw_message_send: { tool: "message", action: "send" },
-    openclaw_message_broadcast: { tool: "message", action: "broadcast" },
-    openclaw_sessions_list: { tool: "sessions_list" },
-    openclaw_sessions_history: { tool: "sessions_history" },
-    openclaw_sessions_send: { tool: "sessions_send" },
-    openclaw_sessions_spawn: { tool: "sessions_spawn" },
-    openclaw_cron_list: { tool: "cron", action: "list" },
-    openclaw_cron_add: { tool: "cron", action: "add" },
-    openclaw_cron_remove: { tool: "cron", action: "remove" },
-    openclaw_cron_run: { tool: "cron", action: "run" },
-    openclaw_nodes_status: { tool: "nodes", action: "status" },
-    openclaw_nodes_notify: { tool: "nodes", action: "notify" },
-    openclaw_nodes_camera_snap: { tool: "nodes", action: "camera_snap" },
-    openclaw_nodes_location: { tool: "nodes", action: "location_get" },
-    openclaw_nodes_run: { tool: "nodes", action: "run" },
-    openclaw_web_search: { tool: "web_search" },
-    openclaw_web_fetch: { tool: "web_fetch" },
-    openclaw_gateway_status: { tool: "session_status" },
-    openclaw_gateway_config_get: { tool: "gateway", action: "config.get" },
-    openclaw_tts: { tool: "tts" },
-    openclaw_memory_search: { tool: "memory_search" },
-  };
+// Two transports exist on the gateway:
+//  - HTTP POST /tools/invoke  → core "tools" (message, tts, web, memory, sessions list/history/spawn)
+//  - WebSocket gateway methods → cron.*, node.*, config.get  (NOT on the invoke surface)
+// `invoke` mappings go through HTTP; `method` mappings shell out to `openclaw gateway call`.
+type InvokeMapping = { kind: "invoke"; tool: string; action?: string };
+type MethodMapping = {
+  kind: "method";
+  method: string;
+  // Build the gateway method params from the raw MCP args.
+  params: (args: Record<string, unknown>) => Record<string, unknown>;
+};
+type ToolMapping = InvokeMapping | MethodMapping;
 
-  const mapping = toolMapping[mcpToolName];
-  if (!mapping) {
-    throw new Error(`Unknown tool: ${mcpToolName}`);
-  }
+const TOOL_MAPPINGS: Record<string, ToolMapping> = {
+  // --- HTTP /tools/invoke ---
+  openclaw_message_send: { kind: "invoke", tool: "message", action: "send" },
+  openclaw_message_broadcast: { kind: "invoke", tool: "message", action: "broadcast" },
+  openclaw_sessions_list: { kind: "invoke", tool: "sessions_list" },
+  openclaw_sessions_history: { kind: "invoke", tool: "sessions_history" },
+  openclaw_sessions_send: { kind: "invoke", tool: "sessions_send" },
+  openclaw_sessions_spawn: { kind: "invoke", tool: "sessions_spawn" },
+  openclaw_web_search: { kind: "invoke", tool: "web_search" },
+  openclaw_web_fetch: { kind: "invoke", tool: "web_fetch" },
+  openclaw_gateway_status: { kind: "invoke", tool: "session_status" },
+  openclaw_tts: { kind: "invoke", tool: "tts" },
+  openclaw_memory_search: { kind: "invoke", tool: "memory_search" },
 
-  const args: Record<string, unknown> = { ...mcpArgs };
-  if (mapping.action) {
-    args.action = mapping.action;
-  }
-
-  return { tool: mapping.tool, args };
-}
+  // --- WebSocket gateway methods ---
+  openclaw_cron_list: {
+    kind: "method",
+    method: "cron.list",
+    params: (a) => (a.includeDisabled === undefined ? {} : { includeDisabled: a.includeDisabled }),
+  },
+  // cron.add expects the job fields at the root, not wrapped in { job }.
+  openclaw_cron_add: {
+    kind: "method",
+    method: "cron.add",
+    params: (a) => ({ ...((a.job as Record<string, unknown>) ?? a) }),
+  },
+  openclaw_cron_remove: {
+    kind: "method",
+    method: "cron.remove",
+    params: (a) => ({ jobId: a.jobId }),
+  },
+  openclaw_cron_run: {
+    kind: "method",
+    method: "cron.run",
+    params: (a) => ({ jobId: a.jobId }),
+  },
+  openclaw_gateway_config_get: { kind: "method", method: "config.get", params: () => ({}) },
+  openclaw_nodes_status: { kind: "method", method: "node.list", params: () => ({}) },
+  // node.invoke runs a capability (a dotted command string) on a paired node.
+  // Requires nodeId + command + idempotencyKey. Unverifiable without a paired device.
+  openclaw_nodes_notify: {
+    kind: "method",
+    method: "node.invoke",
+    params: (a) => ({ nodeId: a.node, command: "notify", idempotencyKey: randomUUID(), args: a }),
+  },
+  openclaw_nodes_camera_snap: {
+    kind: "method",
+    method: "node.invoke",
+    params: (a) => ({ nodeId: a.node, command: "camera.snap", idempotencyKey: randomUUID(), args: a }),
+  },
+  openclaw_nodes_location: {
+    kind: "method",
+    method: "node.invoke",
+    params: (a) => ({ nodeId: a.node, command: "location.get", idempotencyKey: randomUUID(), args: a }),
+  },
+  openclaw_nodes_run: {
+    kind: "method",
+    method: "node.invoke",
+    params: (a) => ({
+      nodeId: a.node,
+      command: Array.isArray(a.command) ? (a.command as string[]).join(" ") : String(a.command ?? ""),
+      idempotencyKey: randomUUID(),
+      cwd: a.cwd,
+      timeoutMs: a.timeoutMs,
+    }),
+  },
+};
 
 // Invoke a tool via the Gateway HTTP API
 async function invokeGatewayTool(tool: string, args: Record<string, unknown>): Promise<unknown> {
@@ -365,12 +413,48 @@ async function invokeGatewayTool(tool: string, args: Record<string, unknown>): P
   }
 
   const result = await response.json();
-  
+
   if (!result.ok) {
     throw new Error(`Tool error: ${result.error?.message || JSON.stringify(result.error)}`);
   }
 
   return result.result;
+}
+
+// Invoke a gateway WebSocket method (cron.*, node.*, config.get) by shelling out
+// to the `openclaw gateway call` CLI, which handles the WS handshake and
+// device-identity auth and reads OPENCLAW_GATEWAY_TOKEN from the environment.
+function invokeGatewayMethod(method: string, params: Record<string, unknown>): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const argv = [
+      "gateway",
+      "call",
+      method,
+      "--json",
+      "--params",
+      JSON.stringify(params ?? {}),
+      "--timeout",
+      String(GATEWAY_METHOD_TIMEOUT_MS),
+    ];
+    execFile(
+      OPENCLAW_CLI,
+      argv,
+      { timeout: GATEWAY_METHOD_TIMEOUT_MS + 5000, maxBuffer: 10 * 1024 * 1024, env: process.env },
+      (error, stdout, stderr) => {
+        if (error) {
+          const detail = (stderr || stdout || error.message).trim();
+          reject(new Error(`Gateway method ${method} failed: ${detail}`));
+          return;
+        }
+        const text = (stdout || "").trim();
+        try {
+          resolve(text ? JSON.parse(text) : null);
+        } catch {
+          resolve(text); // not JSON — return raw output
+        }
+      }
+    );
+  });
 }
 
 // Create and run the MCP server
@@ -397,8 +481,22 @@ async function main() {
     const { name, arguments: args } = request.params;
 
     try {
-      const { tool, args: gatewayArgs } = mapToolCall(name, args as Record<string, unknown> || {});
-      const result = await invokeGatewayTool(tool, gatewayArgs);
+      const mcpArgs = (args as Record<string, unknown>) || {};
+      const mapping = TOOL_MAPPINGS[name];
+      if (!mapping) {
+        throw new Error(`Unknown tool: ${name}`);
+      }
+
+      let result: unknown;
+      if (mapping.kind === "method") {
+        result = await invokeGatewayMethod(mapping.method, mapping.params(mcpArgs));
+      } else {
+        const gatewayArgs: Record<string, unknown> = { ...mcpArgs };
+        if (mapping.action) {
+          gatewayArgs.action = mapping.action;
+        }
+        result = await invokeGatewayTool(mapping.tool, gatewayArgs);
+      }
 
       return {
         content: [
